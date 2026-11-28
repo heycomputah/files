@@ -1,0 +1,87 @@
+{
+	"name": "@computah/files",
+	"version": "0.1.0",
+	"description": "Seamlessly convert anything to a machine-readable format.",
+	"exports": {
+		".": {
+			"node": {
+				"types": "./dist/node.d.mts",
+				"import": "./dist/node.mjs"
+			},
+			"default": {
+				"types": "./dist/index.d.mts",
+				"import": "./dist/index.mjs"
+			}
+		},
+		"./node": {
+			"types": "./dist/node.d.mts",
+			"import": "./dist/node.mjs"
+		},
+		"./neutral": {
+			"types": "./dist/index.d.mts",
+			"import": "./dist/index.mjs"
+		}
+	},
+	"sideEffects": [
+		"./dist/node.mjs"
+	],
+	"scripts": {
+		"lint": "biome check --write .",
+		"typecheck": "tsc --noEmit",
+		"build": "tsdown",
+		"test": "vitest run"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"keywords": [
+		"agent",
+		"markdown",
+		"document",
+		"audio",
+		"video",
+		"docx",
+		"pptx",
+		"xlsx",
+		"pdf",
+		"html",
+		"mp3",
+		"mp4",
+		"mov",
+		"mkv",
+		"wav"
+	],
+	"author": "Ryan Garber",
+	"license": "MIT",
+	"devEngines": {
+		"runtime": {
+			"name": "node",
+			"version": ">=24 <27",
+			"onFail": "download"
+		}
+	},
+	"packageManager": "pnpm@12.23.0+sha512.02da94ffaf133f46074322afe552f90d40b5f71ae259aefbccdacc5085b1d617e98d65e0131f5748b9b67445978ee5055d7d59a473f1eef0d504854fefcd5975",
+	"type": "module",
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.9",
+		"@types/json-schema": "^7.0.15",
+		"@types/node": "^26.6.11",
+		"knip": "^6.49.0",
+		"tsdown": "^0.23.7",
+		"typescript": "7.1.0-beta",
+		"vitest": "^5.1.2"
+	},
+	"dependencies": {
+		"ai": "^7.0.183",
+		"file-type": "^22.3.0",
+		"markitdown-core": "^0.2.5",
+		"mime": "^4.1.2",
+		"zod": "^4.6.7"
+	},
+	"files": [
+		"dist"
+	],
+	"repository": {
+		"url": "git+https://github.com/heycomputah/files.git"
+	}
+}

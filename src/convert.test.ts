@@ -1,0 +1,313 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { FilePart } from "ai";
+import { createConverter } from "./convert.ts";
+import { remoteFfmpeg, serveFfmpeg } from "./ffmpeg/remote.ts";
+import type { Ffmpeg, MediaRequest, MediaResult } from "./ffmpeg/schema.ts";
+import { Files } from "./file.ts";
+import { nativeFfmpeg } from "./node.ts";
+
+const PNG = new Uint8Array([
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48,
+	0x44, 0x52,
+]);
+
+/** An ffmpeg that records what it is asked for and makes it up. */
+const fake = (answer: Partial<MediaResult> = {}) => {
+	const requests: MediaRequest[] = [];
+	const ffmpeg: Ffmpeg = {
+		kind: "native",
+		status: async () => ({ available: true, kind: "native" }),
+		process: async (request) => {
+			requests.push(request);
+			return {
+				info: {
+					duration: 10,
+					tags: {},
+					chapters: [],
+					streams: [
+						{ index: 0, type: "video", codec: "h264", description: "" },
+						{ index: 1, type: "audio", codec: "aac", description: "" },
+					],
+				},
+				frames: request.frames
+					? [{ data: PNG, mediaType: request.frames.mediaType, time: 5 }]
+					: [],
+				spectrograms: [],
+				captions: [],
+				warnings: [],
+				...(request.transcode
+					? {
+							transcoded: {
+								data: new Uint8Array([1]),
+								mediaType: request.transcode.mediaType,
+							},
+						}
+					: {}),
+				...(request.audio
+					? { audio: { data: new Uint8Array([2]), mediaType: "audio/mpeg" } }
+					: {}),
+				...answer,
+			};
+		},
+		close: async () => {},
+	};
+	return { ffmpeg, requests };
+};
+
+const MP4 = new Uint8Array([
+	0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0x02, 0,
+	0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
+]);
+
+describe("Files.detect", () => {
+	it("trusts a signature over a name, and text over a name's guess", async () => {
+		expect(await Files.detect({ data: PNG, name: "photo.jpg" })).toBe(
+			"image/png",
+		);
+		const code = new TextEncoder().encode("export const a = 1;");
+		expect(await Files.detect({ data: code, name: "a.ts" })).toBe("text/plain");
+		expect(
+			await Files.detect({
+				data: new TextEncoder().encode("a,b\n1,2"),
+				name: "x.csv",
+			}),
+		).toBe("text/csv");
+	});
+
+	it("reads AI SDK file parts and base64", async () => {
+		const part: FilePart = {
+			type: "file",
+			mediaType: "image",
+			filename: "x.png",
+			data: { type: "data", data: btoa(String.fromCharCode(...PNG)) },
+		};
+		expect(await Files.read(part)).toMatchObject({
+			mediaType: "image/png",
+			name: "x.png",
+		});
+		expect(
+			await Files.read({
+				type: "file",
+				mediaType: "image/png",
+				data: new URL("https://example.com/x.png"),
+			}),
+		).toBeUndefined();
+	});
+});
+
+describe("createConverter", () => {
+	it("passes on what the model takes, untouched", async () => {
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({ formats: ["image/*"], ffmpeg });
+		const [part] = await converter.convert({ data: PNG, name: "a.png" });
+		expect(part).toEqual({
+			type: "file",
+			mediaType: "image/png",
+			filename: "a.png",
+			data: { type: "data", data: PNG },
+		});
+		expect(requests).toHaveLength(0);
+	});
+
+	it("converts media into a format of a kind the model takes", async () => {
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({ formats: ["video/webm"], ffmpeg });
+		const parts = await converter.convert({ data: MP4, name: "clip.mp4" });
+		expect(requests[0]?.transcode?.mediaType).toBe("video/webm");
+		expect(requests[0]?.frames).toBeUndefined();
+		expect(parts).toMatchObject([
+			{ type: "file", mediaType: "video/webm", filename: "clip.webm" },
+		]);
+	});
+
+	it("gives a model that hears and sees a video's sound and frames", async () => {
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({ formats: ["jpg", "mp3"], ffmpeg });
+		const parts = await converter.convert({ data: MP4, name: "clip.mp4" });
+		expect(requests[0]).toMatchObject({
+			transcode: { mediaType: "audio/mpeg" },
+			frames: { mediaType: "image/jpeg" },
+			captions: true,
+		});
+		expect(requests[0]?.spectrogram).toBeUndefined();
+		expect(parts.map((part) => part.type)).toEqual([
+			"text",
+			"file",
+			"text",
+			"file",
+			"text",
+		]);
+		expect(parts[0]).toMatchObject({
+			text: expect.stringContaining('<file name="clip.mp4" type="video/mp4">'),
+		});
+		expect(parts.at(-1)).toEqual({ type: "text", text: "</file>" });
+	});
+
+	it("transcribes for a model that cannot hear", async () => {
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({
+			formats: [],
+			ffmpeg,
+			transcribe: async () => ({
+				text: "hi there",
+				segments: [{ text: "hi there", startSecond: 1, endSecond: 2 }],
+			}),
+		});
+		const [part] = await converter.convert({ data: MP4, name: "clip.mp4" });
+		expect(requests[0]?.audio).toEqual({ mediaType: "audio/mpeg" });
+		expect(requests[0]?.frames).toBeUndefined();
+		expect(part).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("Transcript:\n[0:01] hi there"),
+		});
+	});
+
+	it("describes media it could not convert to the model's format", async () => {
+		const { ffmpeg, requests } = fake({
+			transcoded: undefined,
+			warnings: ["Converting to image/png: no"],
+		});
+		const converter = createConverter({ formats: ["image/png"], ffmpeg });
+		const parts = await converter.convert({
+			data: new Uint8Array([0x42, 0x4d, 0, 0, 0, 0, 0, 0, 0, 0, 0x36]),
+			name: "a.bmp",
+		});
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.transcode).toBeUndefined();
+		expect(parts[0]).toMatchObject({
+			text: expect.stringContaining("Converting to image/png: no"),
+		});
+	});
+
+	it("labels text it decodes with the file's name", async () => {
+		const converter = createConverter({ formats: [], ffmpeg: false });
+		const parts = await converter.convert({
+			data: new TextEncoder().encode("const a = 1;"),
+			name: "a.ts",
+		});
+		expect(parts).toEqual([
+			{
+				type: "text",
+				text: '<file name="a.ts" type="text/plain">\nconst a = 1;\n</file>',
+			},
+		]);
+	});
+});
+
+describe("remoteFfmpeg", () => {
+	it("checks requests on the serving side and results on the asking side", async () => {
+		const { ffmpeg } = fake();
+		const served = serveFfmpeg(ffmpeg);
+		// What crossing a process boundary does to values.
+		const remote = remoteFfmpeg({
+			status: async () => structuredClone(await served.status()),
+			process: async (request) =>
+				structuredClone(await served.process(structuredClone(request))),
+		});
+		expect(await remote.status()).toMatchObject({
+			available: true,
+			kind: "remote",
+		});
+		const result = await remote.process({
+			data: MP4,
+			mediaType: "video/mp4",
+			frames: { count: 1, maxDimension: 64, mediaType: "image/png" },
+		});
+		expect(result.frames[0]?.data).toBeInstanceOf(Uint8Array);
+		await expect(
+			served.process({ data: "not bytes", mediaType: "video/mp4" }),
+		).rejects.toThrow();
+		await expect(
+			served.process({
+				data: MP4,
+				mediaType: "video/mp4",
+				frames: { count: 10_000, maxDimension: 64, mediaType: "image/png" },
+			}),
+		).rejects.toThrow();
+	});
+});
+
+const hasFfmpeg =
+	spawnSync("ffmpeg", ["-hide_banner", "-version"]).status === 0;
+
+describe.skipIf(!hasFfmpeg)("with a native ffmpeg", () => {
+	const dir = mkdtempSync(join(tmpdir(), "computah-files-test-"));
+	afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+	it("turns a video into frames, a spectrogram, captions and chapters", async () => {
+		writeFileSync(
+			join(dir, "subs.srt"),
+			"1\n00:00:00,500 --> 00:00:01,500\nHello there.\n",
+		);
+		writeFileSync(
+			join(dir, "meta.txt"),
+			";FFMETADATA1\ntitle=Test clip\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Intro\n",
+		);
+		const made = spawnSync(
+			"ffmpeg",
+			[
+				"-hide_banner",
+				"-loglevel",
+				"error",
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc2=s=320x240:d=2:r=10",
+				"-f",
+				"lavfi",
+				"-i",
+				"sine=frequency=440:duration=2",
+				"-i",
+				"subs.srt",
+				"-i",
+				"meta.txt",
+				"-map",
+				"0",
+				"-map",
+				"1",
+				"-map",
+				"2",
+				"-map_metadata",
+				"3",
+				"-map_chapters",
+				"3",
+				"-c:v",
+				"mpeg4",
+				"-c:a",
+				"aac",
+				"-c:s",
+				"mov_text",
+				"-y",
+				"clip.mp4",
+			],
+			{ cwd: dir },
+		);
+		expect(made.status).toBe(0);
+
+		const ffmpeg = nativeFfmpeg();
+		const converter = createConverter({ formats: ["image/*"], ffmpeg });
+		const parts = await converter.convert({
+			data: readFileSync(join(dir, "clip.mp4")),
+			name: "clip.mp4",
+		});
+		const text = parts
+			.filter((part) => part.type === "text")
+			.map((part) => part.text)
+			.join("\n");
+		expect(text).toContain("- title: Test clip");
+		expect(text).toContain("- 0:00–0:02 Intro");
+		expect(text).toContain("[0:00.5] Hello there.");
+		expect(text).toContain("Frame at 0:00.5:");
+		expect(text).toContain("Spectrogram of 0:00.0–0:02.0");
+		const files = parts.filter((part) => part.type === "file");
+		expect(files.map((part) => part.mediaType)).toEqual([
+			"image/jpeg",
+			"image/jpeg",
+			"image/png",
+		]);
+		await ffmpeg.close();
+	});
+});
