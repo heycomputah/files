@@ -148,6 +148,12 @@ export const zFfmpegStatus = z.object({
 	path: z.string().optional(),
 	/** Where it came from: `option`, `env`, `computah`, `system`, `cdn`… */
 	source: z.string().optional(),
+	/**
+	 * The media types it can write (`image/webp`, `audio/mpeg`…), of those
+	 * this package converts into. Unset where that is not known, and taken
+	 * to be all of them.
+	 */
+	encodes: z.array(z.string().max(255)).max(64).optional(),
 	/** Whether `install()` can put one there. */
 	installable: z.boolean().optional(),
 	error: z.string().optional(),

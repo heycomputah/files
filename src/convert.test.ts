@@ -7,7 +7,8 @@ import { createConverter } from "./convert.ts";
 import { remoteFfmpeg, serveFfmpeg } from "./ffmpeg/remote.ts";
 import type { Ffmpeg, MediaRequest, MediaResult } from "./ffmpeg/schema.ts";
 import { Files } from "./file.ts";
-import { nativeFfmpeg } from "./node.ts";
+import { imageSize } from "./image.ts";
+import { autoFfmpeg, nativeFfmpeg, nodeWasmFfmpeg } from "./node.ts";
 
 const PNG = new Uint8Array([
 	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48,
@@ -15,11 +16,18 @@ const PNG = new Uint8Array([
 ]);
 
 /** An ffmpeg that records what it is asked for and makes it up. */
-const fake = (answer: Partial<MediaResult> = {}) => {
+const fake = (
+	answer: Partial<MediaResult> = {},
+	{ encodes }: { encodes?: string[] } = {},
+) => {
 	const requests: MediaRequest[] = [];
 	const ffmpeg: Ffmpeg = {
 		kind: "native",
-		status: async () => ({ available: true, kind: "native" }),
+		status: async () => ({
+			available: true,
+			kind: "native",
+			...(encodes ? { encodes } : {}),
+		}),
 		process: async (request) => {
 			requests.push(request);
 			return {
@@ -55,6 +63,16 @@ const fake = (answer: Partial<MediaResult> = {}) => {
 		close: async () => {},
 	};
 	return { ffmpeg, requests };
+};
+
+/** A PNG's signature and header, for an image of this size. */
+const PNG_OF = (width: number, height: number) => {
+	const data = new Uint8Array(33);
+	data.set(PNG);
+	const view = new DataView(data.buffer);
+	view.setUint32(16, width);
+	view.setUint32(20, height);
+	return data;
 };
 
 const MP4 = new Uint8Array([
@@ -179,6 +197,85 @@ describe("createConverter", () => {
 		expect(requests[1]?.transcode).toBeUndefined();
 		expect(parts[0]).toMatchObject({
 			text: expect.stringContaining("Converting to image/png: no"),
+		});
+	});
+
+	it("converts only into types the ffmpeg can write", async () => {
+		const { ffmpeg, requests } = fake({}, { encodes: ["image/png"] });
+		const converter = createConverter({
+			formats: ["image/webp", "image/png"],
+			ffmpeg,
+		});
+		const parts = await converter.convert({ data: MP4, name: "clip.mp4" });
+		expect(requests[0]?.frames?.mediaType).toBe("image/png");
+		expect(parts.filter((part) => part.type === "file")).toMatchObject([
+			{ mediaType: "image/png" },
+		]);
+	});
+
+	it("tries the model's next type when one cannot be written", async () => {
+		const { ffmpeg, requests } = fake();
+		const failing: Ffmpeg = {
+			...ffmpeg,
+			process: async (request) => {
+				const result = await ffmpeg.process(request);
+				if (request.transcode?.mediaType !== "image/png") return result;
+				const { transcoded: _, ...rest } = result;
+				return { ...rest, warnings: ["Converting to image/png: no"] };
+			},
+		};
+		const converter = createConverter({
+			formats: ["image/png", "image/jpeg"],
+			ffmpeg: failing,
+		});
+		const parts = await converter.convert({
+			data: new Uint8Array([0x42, 0x4d, 0, 0, 0, 0, 0, 0, 0, 0, 0x36]),
+			name: "a.bmp",
+		});
+		expect(requests.map((request) => request.transcode?.mediaType)).toEqual([
+			"image/png",
+			"image/jpeg",
+		]);
+		expect(parts).toMatchObject([
+			{ type: "file", mediaType: "image/jpeg", filename: "a.jpg" },
+		]);
+	});
+
+	it("scales down images the model takes that are too large", async () => {
+		const large = PNG_OF(4000, 3000);
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({
+			formats: ["image/jpeg", "image/png"],
+			ffmpeg,
+			media: { transcode: { maxDimension: 1568 } },
+		});
+		const [part] = await converter.convert({ data: large, name: "big.png" });
+		expect(requests).toEqual([
+			expect.objectContaining({
+				transcode: { mediaType: "image/png", maxDimension: 1568 },
+			}),
+		]);
+		expect(part).toMatchObject({ mediaType: "image/png", filename: "big.png" });
+
+		// One that fits never reaches ffmpeg.
+		const small = PNG_OF(800, 600);
+		const [same] = await converter.convert({ data: small, name: "small.png" });
+		expect(requests).toHaveLength(1);
+		expect(same).toMatchObject({ data: { data: small } });
+	});
+
+	it("sends a large image as it is where it cannot be scaled", async () => {
+		const large = PNG_OF(4000, 3000);
+		const { ffmpeg } = fake({ transcoded: undefined, warnings: ["no"] });
+		const converter = createConverter({
+			formats: ["image/png"],
+			ffmpeg,
+			media: { transcode: { maxDimension: 1568 } },
+		});
+		const [part] = await converter.convert({ data: large, name: "big.png" });
+		expect(part).toMatchObject({
+			mediaType: "image/png",
+			data: { data: large },
 		});
 	});
 
@@ -310,4 +407,74 @@ describe.skipIf(!hasFfmpeg)("with a native ffmpeg", () => {
 		]);
 		await ffmpeg.close();
 	});
+
+	it("scales a large image down in its own format", async () => {
+		const made = spawnSync(
+			"ffmpeg",
+			[
+				"-hide_banner",
+				"-loglevel",
+				"error",
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc2=s=3000x2000",
+				"-frames:v",
+				"1",
+				"-y",
+				"big.jpg",
+			],
+			{ cwd: dir },
+		);
+		expect(made.status).toBe(0);
+		const ffmpeg = nativeFfmpeg();
+		const converter = createConverter({
+			formats: ["image/jpeg", "image/png"],
+			ffmpeg,
+			media: { transcode: { maxDimension: 1000 } },
+		});
+		const [part] = await converter.convert({
+			data: readFileSync(join(dir, "big.jpg")),
+			name: "big.jpg",
+		});
+		expect(part).toMatchObject({
+			mediaType: "image/jpeg",
+			filename: "big.jpg",
+		});
+		const data = (part as FilePart & { data: { data: Uint8Array } }).data.data;
+		expect(imageSize(data)).toEqual({ width: 1000, height: 667 });
+		await ffmpeg.close();
+	});
+
+	it("writes what the native ffmpeg cannot with WebAssembly", async () => {
+		const native = nativeFfmpeg();
+		const status = await native.status();
+		expect(status.encodes).toContain("image/png");
+		const made = spawnSync(
+			"ffmpeg",
+			[
+				"-hide_banner",
+				"-loglevel",
+				"error",
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc2=s=64x48",
+				"-frames:v",
+				"1",
+				"-y",
+				"a.bmp",
+			],
+			{ cwd: dir },
+		);
+		expect(made.status).toBe(0);
+		const ffmpeg = autoFfmpeg([native, nodeWasmFfmpeg()]);
+		const converter = createConverter({ formats: ["image/webp"], ffmpeg });
+		const [part] = await converter.convert({
+			data: readFileSync(join(dir, "a.bmp")),
+			name: "a.bmp",
+		});
+		expect(part).toMatchObject({ type: "file", mediaType: "image/webp" });
+		await ffmpeg.close();
+	}, 120_000);
 });

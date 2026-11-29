@@ -122,11 +122,22 @@ type Reply =
 	| { id: number; ok: true; value?: unknown }
 	| { id: number; ok: false; error: string };
 
+/** Imports a module by URL. */
+type Importer = (
+	url: string,
+) => Promise<{ default: (options: object) => unknown }>;
+
 /**
  * The core's side of the conversation. It runs in a worker, where it is
- * sent as source, so it references nothing outside itself.
+ * sent as source, so it references nothing outside itself. It is handed
+ * its `import()` rather than calling it: a dev server (Vite's) rewrites
+ * `import()` in source it serves to call a helper of its own, which a
+ * worker made from this function's text would not have.
  */
-function host(post: (reply: Reply, transfer?: Transferable[]) => void) {
+function host(
+	post: (reply: Reply, transfer?: Transferable[]) => void,
+	load: Importer,
+) {
 	interface Core {
 		FS: {
 			mkdir: (path: string) => void;
@@ -169,9 +180,7 @@ function host(post: (reply: Reply, transfer?: Transferable[]) => void) {
 					scope.self = { location: { href: "file:///ffmpeg-core.js" } };
 				}
 				try {
-					const module = await import(
-						/* @vite-ignore */ /* webpackIgnore: true */ message.url ?? ""
-					);
+					const module = await load(message.url ?? "");
 					core = (await module.default({ wasmBinary: message.wasm })) as Core;
 				} finally {
 					if (!previous?.location) {
@@ -281,9 +290,17 @@ export const webWorker: WorkerFactory | undefined =
 			}
 		: undefined;
 
-/** The worker's source: the host, wired to the worker's messages. */
+/**
+ * The worker's source: the host, wired to the worker's messages. Its
+ * `import()` is written here, in a string, where no bundler or dev server
+ * rewrites it.
+ */
 const workerSource = () =>
-	`const handle = (${host.toString()})((reply, transfer) => self.postMessage(reply, transfer ?? []));\nself.onmessage = (event) => handle(event.data);\n`;
+	`const handle = (${host.toString()})((reply, transfer) => self.postMessage(reply, transfer ?? []), (url) => import(url));\nself.onmessage = (event) => handle(event.data);\n`;
+
+/** This thread's `import()`, for a core run without a worker. */
+const importHere: Importer = (url) =>
+	import(/* @vite-ignore */ /* webpackIgnore: true */ url);
 
 interface Client {
 	readonly stopped: boolean;
@@ -329,7 +346,7 @@ const connect = (worker: WorkerFactory | undefined): Client => {
 			fail(new Error("The ffmpeg worker was stopped."));
 		};
 	} else {
-		const handle = host(settle);
+		const handle = host(settle, importHere);
 		send = (message) => void handle(message as Parameters<typeof handle>[0]);
 		terminate = () => fail(new Error("ffmpeg was stopped."));
 	}
@@ -396,7 +413,7 @@ export const wasmFfmpeg = ({
 		client ??= (async () => {
 			const core = await load({ signal });
 			const connection = connect(worker || undefined);
-			const wasm = core.wasm.slice().buffer;
+			const wasm = new Uint8Array(core.wasm).buffer;
 			await connection.call(
 				{
 					type: "load",
@@ -435,9 +452,14 @@ export const wasmFfmpeg = ({
 			const ready = async (signal?: AbortSignal) => {
 				if (connection && !connection.stopped) return connection;
 				connection = await start(signal);
-				// Copied, not transferred: the caller's bytes stay theirs.
+				// Copied, not transferred: the caller's bytes stay theirs. Into
+				// a new array: a Node Buffer's `slice()` is a view of its pool,
+				// which cannot be transferred.
 				const copies = Object.fromEntries(
-					Object.entries(files).map(([name, data]) => [name, data.slice()]),
+					Object.entries(files).map(([name, data]) => [
+						name,
+						new Uint8Array(data),
+					]),
 				);
 				await connection.call(
 					{ type: "open", dir, files: copies },

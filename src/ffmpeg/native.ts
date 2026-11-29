@@ -13,6 +13,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { Commands } from "./commands.ts";
 import { createFfmpeg, type FfmpegRunner, type RunResult } from "./ffmpeg.ts";
 import type {
 	Ffmpeg,
@@ -353,6 +354,15 @@ export const nativeFfmpeg = ({
 				"-version",
 			]);
 			const version = /ffmpeg version (\S+)/.exec(stdout)?.[1];
+			// Builds differ in what they can write: Homebrew's has no libwebp.
+			const encoders =
+				code === 0
+					? await exec(found.path, ["-hide_banner", "-encoders"])
+					: undefined;
+			const encodes =
+				encoders?.code === 0
+					? Commands.encodes(Commands.parseEncoders(encoders.stdout))
+					: undefined;
 			return {
 				available: code === 0,
 				kind: "native",
@@ -360,6 +370,7 @@ export const nativeFfmpeg = ({
 				source: found.source,
 				installable,
 				...(version ? { version } : {}),
+				...(encodes ? { encodes } : {}),
 				...(code === 0
 					? {}
 					: {

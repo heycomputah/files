@@ -68,6 +68,26 @@ const ENCODERS: Record<string, string[]> = {
 	],
 };
 
+/**
+ * The ffmpeg encoders each type in {@link ENCODERS} is written with: what
+ * a build has to have to make it. Builds differ (Homebrew's has no
+ * libwebp), so an ffmpeg says which it has, by these names.
+ */
+const REQUIRES: Record<string, string[]> = {
+	"image/png": ["png"],
+	"image/jpeg": ["mjpeg"],
+	"image/webp": ["libwebp"],
+	"audio/mpeg": ["libmp3lame"],
+	"audio/wav": ["pcm_s16le"],
+	"audio/flac": ["flac"],
+	"audio/ogg": ["libopus"],
+	"audio/webm": ["libopus"],
+	"audio/mp4": ["aac"],
+	"audio/aac": ["aac"],
+	"video/mp4": ["libx264", "aac"],
+	"video/webm": ["libvpx-vp9", "libopus"],
+};
+
 /** Subtitle codecs that are text, and so become WebVTT; the rest are pictures. */
 const TEXT_SUBTITLES = new Set([
 	"ass",
@@ -109,6 +129,23 @@ const seconds = (value: number) => value.toFixed(3);
 
 export const Commands = {
 	encodable: (mediaType: string) => !!ENCODERS[Formats.canonical(mediaType)],
+
+	/**
+	 * The types an ffmpeg with these encoders (`ffmpeg -encoders`) can
+	 * write, of those this package converts into.
+	 */
+	encodes: (encoders: Iterable<string>) => {
+		const have = new Set(encoders);
+		return Object.entries(REQUIRES)
+			.filter(([, needs]) => needs.every((name) => have.has(name)))
+			.map(([type]) => type);
+	},
+
+	/** The encoder names in what `ffmpeg -encoders` prints. */
+	parseEncoders: (log: string) =>
+		[...log.matchAll(/^\s*[VASD][.\w]{5}\s+(\S+)/gm)].flatMap(([, name]) =>
+			name && name !== "=" ? [name] : [],
+		),
 
 	/**
 	 * Describes the input. ffmpeg exits with an error, having no output to

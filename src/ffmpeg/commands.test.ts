@@ -177,3 +177,30 @@ describe("Commands", () => {
 		).toThrow();
 	});
 });
+
+describe("Commands.encodes", () => {
+	it("reads `ffmpeg -encoders` into the types it can write", () => {
+		const log = ` V..... = Video
+ A..... = Audio
+ ------
+ VF.... png                  PNG (Portable Network Graphics) image
+ VFS... mjpeg                MJPEG (Motion JPEG)
+ V....D libx264              libx264 H.264
+ A..... aac                  AAC (Advanced Audio Coding)
+ A....D libmp3lame           libmp3lame MP3`;
+		const encoders = Commands.parseEncoders(log);
+		expect(encoders).toEqual(["png", "mjpeg", "libx264", "aac", "libmp3lame"]);
+		const types = Commands.encodes(encoders);
+		expect(types).toEqual(
+			expect.arrayContaining([
+				"image/png",
+				"image/jpeg",
+				"audio/mpeg",
+				"audio/mp4",
+				"video/mp4",
+			]),
+		);
+		expect(types).not.toContain("image/webp");
+		expect(types).not.toContain("video/webm");
+	});
+});

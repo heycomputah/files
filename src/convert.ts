@@ -4,6 +4,7 @@ import { autoFfmpeg } from "./ffmpeg/auto.ts";
 import type { Ffmpeg, MediaRequest, MediaResult } from "./ffmpeg/schema.ts";
 import { type ContextFile, Files, type Input } from "./file.ts";
 import { type Format, Formats, type MediaKind } from "./formats.ts";
+import { imageSize } from "./image.ts";
 import { Text } from "./text.ts";
 
 /** What a file becomes: AI SDK parts, ready for a user message's content. */
@@ -14,6 +15,11 @@ export interface MediaOptions {
 	 * Re-encode media in a format the model takes, where it takes the kind
 	 * (audio, say) but not this file's format. Video goes to audio where the
 	 * model hears but cannot watch. Default true.
+	 *
+	 * `maxDimension` caps the long edge of every image, those the model
+	 * takes as they are included: one larger is scaled down (in its own
+	 * format, where ffmpeg can write it). Video converted for the model is
+	 * capped too.
 	 */
 	transcode?: boolean | { maxDimension?: number };
 	/** Stills of a video, for a model that takes images. */
@@ -132,20 +138,55 @@ export const createConverter = ({
 	const maxDimension =
 		typeof transcode === "object" ? transcode.maxDimension : undefined;
 
-	/** What to ask ffmpeg for, given what the model takes. */
-	const plan = (file: ContextFile, kind: MediaKind): MediaRequest => {
+	/**
+	 * Of `types`, those this ffmpeg can write (all, where it does not say),
+	 * else all of them: a request it cannot fully make still gets the rest.
+	 */
+	const writable = <T extends string>(
+		types: readonly T[],
+		encodes: readonly string[] | undefined,
+		tried: ReadonlySet<string> = new Set(),
+	) => {
+		const untried = types.filter((type) => !tried.has(type));
+		if (!encodes) return untried;
+		const able = untried.filter((type) => encodes.includes(type));
+		return able.length || tried.size ? able : untried;
+	};
+
+	/** The type to re-encode a file of `kind` into: its own first, where it can. */
+	const target = (
+		file: ContextFile,
+		kind: MediaKind,
+		encodes: readonly string[] | undefined,
+		tried?: ReadonlySet<string>,
+	) => {
+		const own = Formats.canonical(file.mediaType);
+		const types: readonly string[] = Formats.encodable[kind];
+		const preferred = types.includes(own)
+			? [own, ...types.filter((type) => type !== own)]
+			: types;
+		return Formats.target(formats, kind, writable(preferred, encodes, tried));
+	};
+
+	/** What to ask ffmpeg for, given what the model takes and ffmpeg writes. */
+	const plan = (
+		file: ContextFile,
+		kind: MediaKind,
+		encodes: readonly string[] | undefined,
+		tried?: ReadonlySet<string>,
+	): MediaRequest => {
 		const request: MediaRequest = {
 			data: file.data,
 			mediaType: file.mediaType,
 			...(file.name ? { name: file.name } : {}),
 		};
 		if (transcode) {
-			const target =
-				Formats.target(formats, kind) ??
-				(kind === "video" ? Formats.target(formats, "audio") : undefined);
-			if (target) {
+			const to =
+				target(file, kind, encodes, tried) ??
+				(kind === "video" ? target(file, "audio", encodes, tried) : undefined);
+			if (to) {
 				request.transcode = {
-					mediaType: target,
+					mediaType: to,
 					...(maxDimension ? { maxDimension } : {}),
 				};
 			}
@@ -158,16 +199,16 @@ export const createConverter = ({
 			return request;
 		}
 		const hears = request.transcode !== undefined;
-		const still = Formats.target(formats, "image", [
-			"image/jpeg",
-			"image/png",
-			"image/webp",
-		]);
-		const sharp = Formats.target(formats, "image", [
-			"image/png",
-			"image/jpeg",
-			"image/webp",
-		]);
+		const still = Formats.target(
+			formats,
+			"image",
+			writable(["image/jpeg", "image/png", "image/webp"], encodes),
+		);
+		const sharp = Formats.target(
+			formats,
+			"image",
+			writable(["image/png", "image/jpeg", "image/webp"], encodes),
+		);
 		if (kind === "video" && frames && still) {
 			request.frames = {
 				count: frames.count,
@@ -213,23 +254,37 @@ export const createConverter = ({
 	): Promise<ContextPart[] | undefined> => {
 		const host = ffmpeg();
 		if (!host) return undefined;
-		let request = plan(file, kind);
+		let request: MediaRequest;
 		let result: MediaResult;
 		try {
+			const { encodes } = await host.status();
+			request = plan(file, kind, encodes);
 			result = await host.process(request, { signal });
-			const same =
+			const same = (request: MediaRequest) =>
 				request.transcode && Formats.kind(request.transcode.mediaType) === kind;
-			if (same && result.transcoded) {
+			// One type it could not write: try the next the model takes.
+			const tried = new Set<string>();
+			while (same(request) && !result.transcoded && request.transcode) {
+				tried.add(Formats.canonical(request.transcode.mediaType));
+				const next = plan(file, kind, encodes, tried);
+				if (!same(next)) break;
+				const earlier = result.warnings;
+				request = next;
+				result = await host.process(request, { signal });
+				result.warnings.unshift(...earlier);
+			}
+			if (same(request) && result.transcoded) {
+				const transcoded = result.transcoded;
 				return [
 					filePart({
-						...result.transcoded,
+						...transcoded,
 						...(file.name
-							? { name: rename(file.name, result.transcoded.mediaType) }
+							? { name: rename(file.name, transcoded.mediaType) }
 							: {}),
 					}),
 				];
 			}
-			if (same) {
+			if (same(request)) {
 				// It could not be converted: describe it instead.
 				const { transcode: _, ...rest } = request;
 				request = rest;
@@ -321,6 +376,56 @@ export const createConverter = ({
 		return parts;
 	};
 
+	/**
+	 * An image the model takes, scaled down to `maxDimension` where it is
+	 * larger. Undefined where it fits, or could not be scaled: then it goes
+	 * as it is, which the model takes anyway.
+	 */
+	const fitted = async (
+		file: ContextFile,
+		signal?: AbortSignal,
+	): Promise<FilePart | undefined> => {
+		if (!transcode || !maxDimension) return undefined;
+		if (Formats.kind(file.mediaType) !== "image") return undefined;
+		const size = imageSize(file.data);
+		if (!size || Math.max(size.width, size.height) <= maxDimension) {
+			return undefined;
+		}
+		const host = ffmpeg();
+		if (!host) return undefined;
+		try {
+			const { encodes } = await host.status();
+			const tried = new Set<string>();
+			for (;;) {
+				const to = target(file, "image", encodes, tried);
+				if (!to) return undefined;
+				const result = await host.process(
+					{
+						data: file.data,
+						mediaType: file.mediaType,
+						...(file.name ? { name: file.name } : {}),
+						transcode: { mediaType: to, maxDimension },
+					},
+					{ signal },
+				);
+				if (result.transcoded) {
+					const { mediaType } = result.transcoded;
+					const same = mediaType === Formats.canonical(file.mediaType);
+					return filePart({
+						...result.transcoded,
+						...(file.name
+							? { name: same ? file.name : rename(file.name, mediaType) }
+							: {}),
+					});
+				}
+				tried.add(to);
+			}
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			return undefined;
+		}
+	};
+
 	const fromDocument = async (file: ContextFile) => {
 		const extension =
 			(file.name && /\.([\w-]{1,10})$/.exec(file.name)?.[1]?.toLowerCase()) ||
@@ -345,7 +450,9 @@ export const createConverter = ({
 			const file = await Files.read(input);
 			// Nothing here to convert: pass it on as it came.
 			if (!file) return [input as FilePart];
-			if (Formats.supports(formats, file.mediaType)) return [filePart(file)];
+			if (Formats.supports(formats, file.mediaType)) {
+				return [(await fitted(file, signal)) ?? filePart(file)];
+			}
 
 			const kind = Formats.kind(file.mediaType);
 			if (
