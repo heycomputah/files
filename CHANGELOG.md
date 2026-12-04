@@ -1,3 +1,10 @@
+## v0.1.3 (2026-12-04)
+
+### Features
+
+- token measurement ([474a046](https://github.com/heycomputah/files/commit/474a046b10247406b44dc08247323b20d43b2af3))
+- conversion cache ([474a046](https://github.com/heycomputah/files/commit/474a046b10247406b44dc08247323b20d43b2af3))
+
 ## v0.1.2 (2026-11-29)
 
 ### Features

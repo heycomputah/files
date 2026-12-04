@@ -1,6 +1,6 @@
 {
 	"name": "@computah/files",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"description": "Seamlessly convert anything to a machine-readable format.",
 	"exports": {
 		".": {
