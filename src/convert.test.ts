@@ -478,3 +478,42 @@ describe.skipIf(!hasFfmpeg)("with a native ffmpeg", () => {
 		await ffmpeg.close();
 	}, 120_000);
 });
+
+describe("Converter.measure", () => {
+	it("measures an image the model takes from its header, without ffmpeg", async () => {
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({
+			formats: ["image/png"],
+			ffmpeg,
+			media: { transcode: { maxDimension: 1568 } },
+		});
+		expect(
+			await converter.measure({ data: PNG_OF(4000, 3000), name: "big.png" }),
+		).toEqual([{ type: "image", width: 1568, height: 1176 }]);
+		expect(requests).toHaveLength(0);
+	});
+
+	it("measures sound and video the model takes by what ffmpeg reads, once", async () => {
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({ formats: ["video/mp4"], ffmpeg });
+		const clip = { data: MP4, name: "clip.mp4" };
+		const first = await converter.measure(clip);
+		expect(first).toEqual([{ type: "video", seconds: 10 }]);
+		expect(await converter.measure(clip)).toEqual(first);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.transcode).toBeUndefined();
+	});
+
+	it("converts what the model does not take once, for measuring and sending", async () => {
+		const { ffmpeg, requests } = fake();
+		const converter = createConverter({ formats: ["image/png"], ffmpeg });
+		const clip = { data: MP4, name: "clip.mp4" };
+		const measures = await converter.measure(clip);
+		expect(measures.some((measure) => measure.type === "text")).toBe(true);
+		// The description, and the frame.
+		expect(measures.length).toBeGreaterThan(1);
+		const parts = await converter.convert(clip);
+		expect(await converter.convert(clip)).toBe(parts);
+		expect(requests).toHaveLength(1);
+	});
+});

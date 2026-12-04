@@ -1,11 +1,19 @@
 import type { FilePart, TextPart } from "ai";
 import type { MarkItDown } from "markitdown-core";
+import { type ConvertCache, createCache, digest } from "./cache.ts";
 import { autoFfmpeg } from "./ffmpeg/auto.ts";
-import type { Ffmpeg, MediaRequest, MediaResult } from "./ffmpeg/schema.ts";
+import type {
+	Ffmpeg,
+	MediaInfo,
+	MediaRequest,
+	MediaResult,
+} from "./ffmpeg/schema.ts";
 import { type ContextFile, Files, type Input } from "./file.ts";
 import { type Format, Formats, type MediaKind } from "./formats.ts";
 import { imageSize } from "./image.ts";
+import { mediaMeasure, pdfPages } from "./measure.ts";
 import { Text } from "./text.ts";
+import { type Measure, Tokens } from "./tokens.ts";
 
 /** What a file becomes: AI SDK parts, ready for a user message's content. */
 export type ContextPart = TextPart | FilePart;
@@ -56,6 +64,12 @@ export interface ConverterOptions {
 	transcribe?: Transcriber;
 	/** A markitdown to convert documents with, where one is configured. */
 	markitdown?: Pick<MarkItDown, "convert">;
+	/**
+	 * Where conversions are kept, by a digest of each file's bytes: one may
+	 * be shared between converters. Default: one of this converter's own,
+	 * of 64 MiB. `false` keeps nothing.
+	 */
+	cache?: ConvertCache | false;
 }
 
 export interface Converter {
@@ -65,6 +79,18 @@ export interface Converter {
 		input: Input,
 		options?: { signal?: AbortSignal },
 	) => Promise<ContextPart[]>;
+	/**
+	 * What `convert` gives for a file, measured as providers price it (see
+	 * `Tokens`). A file the model takes as it is, is measured from its
+	 * header (an image's size, a PDF's pages) or ffmpeg's reading of it (a
+	 * clip's length), never converted; anything else is converted, and the
+	 * conversion kept for `convert`. Empty for a reference (a URL) rather
+	 * than bytes.
+	 */
+	measure: (
+		input: Input,
+		options?: { signal?: AbortSignal },
+	) => Promise<Measure[]>;
 	/** Stops the ffmpeg this made, if it made one. */
 	close: () => Promise<void>;
 }
@@ -91,6 +117,21 @@ const rename = (name: string | undefined, mediaType: string, suffix = "") => {
 	return `${base}${suffix}.${Formats.extension(mediaType) ?? "bin"}`;
 };
 
+/** Bytes a conversion holds: what it is kept in a cache under. */
+const partsSize = (parts: readonly ContextPart[]) =>
+	parts.reduce((total, part) => {
+		if (part.type === "text") return total + part.text.length * 2;
+		const data = part.data;
+		const bytes =
+			typeof data === "object" && data && "type" in data && data.type === "data"
+				? data.data
+				: data;
+		if (typeof bytes === "string") return total + bytes.length * 2;
+		if (bytes instanceof Uint8Array || bytes instanceof ArrayBuffer)
+			return total + bytes.byteLength;
+		return total + 1_024;
+	}, 0);
+
 /** Parts, with consecutive text joined into one. */
 const createParts = () => {
 	const parts: ContextPart[] = [];
@@ -111,7 +152,34 @@ export const createConverter = ({
 	media = {},
 	transcribe,
 	markitdown: markitdownOption,
+	cache: cacheOption,
 }: ConverterOptions): Converter => {
+	const cache =
+		cacheOption === false ? undefined : (cacheOption ?? createCache());
+	/** What sets this converter's results apart from another's in a shared cache. */
+	const fingerprint = JSON.stringify({
+		formats,
+		media,
+		transcribe: !!transcribe,
+		ffmpeg: ffmpegOption === false ? false : undefined,
+	});
+	const cached = async <T>(
+		kind: string,
+		file: ContextFile,
+		make: () => Promise<T>,
+		size: (value: T) => number,
+	): Promise<T> => {
+		if (!cache) return await make();
+		const key = [
+			kind,
+			fingerprint,
+			await digest(file.data),
+			file.mediaType,
+			file.name ?? "",
+		].join("\n");
+		return await cache.use(key, make, size);
+	};
+
 	let owned: Ffmpeg | undefined;
 	const ffmpeg = () => {
 		if (ffmpegOption !== undefined) return ffmpegOption || undefined;
@@ -440,49 +508,152 @@ export const createConverter = ({
 		return undefined;
 	};
 
+	const convertFile = (
+		file: ContextFile,
+		signal?: AbortSignal,
+	): Promise<ContextPart[]> =>
+		cached(
+			"convert",
+			file,
+			async (): Promise<ContextPart[]> => {
+				if (Formats.supports(formats, file.mediaType)) {
+					return [(await fitted(file, signal)) ?? filePart(file)];
+				}
+
+				const kind = Formats.kind(file.mediaType);
+				if (
+					(kind === "image" || kind === "audio" || kind === "video") &&
+					!NOT_RASTER.has(file.mediaType)
+				) {
+					const parts = await fromMedia(file, kind, signal);
+					if (parts) return parts;
+				}
+
+				const markdown = await fromDocument(file);
+				if (markdown)
+					return [{ type: "text", text: Text.wrap(file, markdown) }];
+
+				if (Files.isText(file.data)) {
+					return [
+						{
+							type: "text",
+							text: Text.wrap(file, new TextDecoder().decode(file.data)),
+						},
+					];
+				}
+				return [
+					{
+						type: "text",
+						text: Text.wrap(
+							file,
+							`This file (${file.data.byteLength.toLocaleString("en")} bytes) could not be converted to anything this model reads.`,
+						),
+					},
+				];
+			},
+			partsSize,
+		);
+
+	/** What ffmpeg reads of a file, without converting it; undefined without one. */
+	const probe = (file: ContextFile, signal?: AbortSignal) =>
+		cached(
+			"probe",
+			file,
+			async (): Promise<MediaInfo | undefined> => {
+				const host = ffmpeg();
+				if (!host) return undefined;
+				try {
+					return (
+						await host.process(
+							{
+								data: file.data,
+								mediaType: file.mediaType,
+								...(file.name ? { name: file.name } : {}),
+							},
+							{ signal },
+						)
+					).info;
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					return undefined;
+				}
+			},
+			() => 1_024,
+		);
+
+	/** A file sent as it is, measured from what it says of itself. */
+	const measureFile = async (
+		file: ContextFile,
+		signal?: AbortSignal,
+	): Promise<Measure> => {
+		const kind = Formats.kind(file.mediaType);
+		const bytes = file.data.byteLength;
+		if (kind === "image") {
+			const size = imageSize(file.data);
+			if (size) {
+				return {
+					type: "image",
+					...(transcode && maxDimension
+						? Tokens.scaleToFit(size, maxDimension)
+						: size),
+				};
+			}
+		}
+		if (kind === "audio" || kind === "video") {
+			return mediaMeasure(kind, bytes, await probe(file, signal));
+		}
+		if (Formats.canonical(file.mediaType) === "application/pdf") {
+			const pages = pdfPages(file.data);
+			return {
+				type: "document",
+				mediaType: file.mediaType,
+				bytes,
+				...(pages ? { pages } : {}),
+			};
+		}
+		if (Files.isText(file.data)) return { type: "text", chars: bytes };
+		return { type: "file", mediaType: file.mediaType, bytes };
+	};
+
+	const measurePart = async (
+		part: ContextPart,
+		signal?: AbortSignal,
+	): Promise<Measure | undefined> => {
+		if (part.type === "text") return { type: "text", chars: part.text.length };
+		const file = await Files.read(part);
+		return file ? await measureFile(file, signal) : undefined;
+	};
+
 	return {
 		formats,
 		close: async () => {
 			await owned?.close();
 		},
 		convert: async (input, options) => {
-			const signal = options?.signal;
 			const file = await Files.read(input);
 			// Nothing here to convert: pass it on as it came.
 			if (!file) return [input as FilePart];
-			if (Formats.supports(formats, file.mediaType)) {
-				return [(await fitted(file, signal)) ?? filePart(file)];
-			}
-
-			const kind = Formats.kind(file.mediaType);
-			if (
-				(kind === "image" || kind === "audio" || kind === "video") &&
-				!NOT_RASTER.has(file.mediaType)
-			) {
-				const parts = await fromMedia(file, kind, signal);
-				if (parts) return parts;
-			}
-
-			const markdown = await fromDocument(file);
-			if (markdown) return [{ type: "text", text: Text.wrap(file, markdown) }];
-
-			if (Files.isText(file.data)) {
-				return [
-					{
-						type: "text",
-						text: Text.wrap(file, new TextDecoder().decode(file.data)),
-					},
-				];
-			}
-			return [
-				{
-					type: "text",
-					text: Text.wrap(
-						file,
-						`This file (${file.data.byteLength.toLocaleString("en")} bytes) could not be converted to anything this model reads.`,
-					),
+			return await convertFile(file, options?.signal);
+		},
+		measure: async (input, options) => {
+			const signal = options?.signal;
+			const file = await Files.read(input);
+			if (!file) return [];
+			return await cached(
+				"measure",
+				file,
+				async () => {
+					if (Formats.supports(formats, file.mediaType)) {
+						return [await measureFile(file, signal)];
+					}
+					const parts = await convertFile(file, signal);
+					const measures = await Promise.all(
+						parts.map((part) => measurePart(part, signal)),
+					);
+					return measures.filter((measure) => measure !== undefined);
 				},
-			];
+				(measures) => 64 * measures.length,
+			);
 		},
 	};
 };

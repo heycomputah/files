@@ -9,6 +9,8 @@
  * This entry runs anywhere. Node, Bun and Deno get `./node.ts` instead,
  * which adds an ffmpeg installed on the machine ahead of WebAssembly.
  */
+
+export { type ConvertCache, createCache, digest } from "./cache.ts";
 export * from "./convert.ts";
 export { autoFfmpeg, setDefaultFfmpeg } from "./ffmpeg/auto.ts";
 export { type Command, Commands } from "./ffmpeg/commands.ts";
@@ -44,3 +46,9 @@ export {
 } from "./file.ts";
 export * from "./formats.ts";
 export { type FileLabel, Text } from "./text.ts";
+export {
+	type Measure,
+	type TokenFamily,
+	type TokenProfile,
+	Tokens,
+} from "./tokens.ts";

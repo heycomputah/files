@@ -53,7 +53,13 @@ const isTextual = (mediaType: string) => {
 };
 
 const fromBase64 = (value: string) => {
-	const binary = atob(value.replace(/^data:[^,]*,/, ""));
+	value = value.replace(/^data:[^,]*,/, "");
+	// Native where the runtime has it: decoding megabytes a character at a time is not free.
+	const native = (
+		Uint8Array as unknown as { fromBase64?: (value: string) => Uint8Array }
+	).fromBase64;
+	if (native) return native.call(Uint8Array, value);
+	const binary = atob(value);
 	const bytes = new Uint8Array(binary.length);
 	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
 	return bytes;
