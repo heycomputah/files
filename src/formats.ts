@@ -2,13 +2,7 @@ import mime from "mime";
 
 /** The top-level IANA media types. */
 export type TopLevel =
-	| "application"
-	| "audio"
-	| "font"
-	| "image"
-	| "model"
-	| "text"
-	| "video";
+	"application" | "audio" | "font" | "image" | "model" | "text" | "video";
 
 /** Extensions worth autocompleting: the formats models and this package know. */
 export type Extension =

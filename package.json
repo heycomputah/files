@@ -23,14 +23,22 @@
 		}
 	},
 	"sideEffects": [
-		"./dist/node.mjs"
+		"./dist/node.mjs",
+		"./src/node.ts"
 	],
 	"scripts": {
+		"cli": "node ./src/cli.ts",
 		"lint": "biome check --write .",
 		"typecheck": "tsc --noEmit",
-		"build": "tsdown",
-		"test": "vitest run"
+		"build": "tsdown && pnpm man",
+		"build:cli": "node ./scripts/build-cli.ts",
+		"test": "vitest run",
+		"man": "node ./scripts/build-man.ts"
 	},
+	"bin": {
+		"computah-files": "./dist/cli.mjs"
+	},
+	"man": "./dist/computah-files.1",
 	"publishConfig": {
 		"access": "public"
 	},
@@ -54,25 +62,36 @@
 	"author": "Ryan Garber",
 	"license": "MIT",
 	"devEngines": {
-		"runtime": {
-			"name": "node",
-			"version": ">=24 <27",
-			"onFail": "download"
-		}
+		"runtime": [
+			{
+				"name": "node",
+				"version": ">=24 <27",
+				"onFail": "download"
+			},
+			{
+				"name": "bun",
+				"version": ">=1.4 <2",
+				"onFail": "download"
+			}
+		]
 	},
-	"packageManager": "pnpm@12.23.0+sha512.02da94ffaf133f46074322afe552f90d40b5f71ae259aefbccdacc5085b1d617e98d65e0131f5748b9b67445978ee5055d7d59a473f1eef0d504854fefcd5975",
+	"packageManager": "pnpm@12.29.0+sha512.deae9ae2928a517c74b622f46829a861265c024d8a26f0900d551a894f026951b8c3a8bfa09cccda152d354adae29fdea33667f67ad6b19c079450a5239a2871",
 	"type": "module",
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.9",
+		"@biomejs/biome": "^2.6.11",
+		"@ryangarber/utils": "^0.1.6",
 		"@types/json-schema": "^7.0.15",
-		"@types/node": "^26.6.11",
-		"ai": "^7.0.183",
-		"knip": "^6.49.0",
-		"tsdown": "^0.23.7",
+		"@types/node": "^26.6.12",
+		"ai": "^7.1.5",
+		"knip": "^6.56.0",
+		"tsdown": "^0.23.10",
 		"typescript": "7.1.0-beta",
 		"vitest": "^5.1.2"
 	},
 	"dependencies": {
+		"@optique/core": "^1.4.0",
+		"@optique/man": "^1.4.0",
+		"@optique/run": "^1.4.0",
 		"file-type": "^22.3.0",
 		"markitdown-core": "^0.2.5",
 		"mime": "^4.1.2",
