@@ -1,3 +1,13 @@
+## v0.1.4 (2026-12-16)
+
+### Features
+
+- terminal cli ([6295e58](https://github.com/heycomputah/files/commit/6295e5811be8df8fca7576d9592faf4fde830848))
+
+### Other
+
+- bump dependencies ([6295e58](https://github.com/heycomputah/files/commit/6295e5811be8df8fca7576d9592faf4fde830848))
+
 ## v0.1.3 (2026-12-04)
 
 ### Features
