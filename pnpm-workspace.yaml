@@ -1,0 +1,9 @@
+minimumReleaseAgeExclude:
+  - markitdown-core
+permissions:
+  '@optique/core':
+    skills: false
+  ai:
+    skills: false
+  tsdown:
+    skills: false
